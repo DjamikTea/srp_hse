@@ -191,6 +191,9 @@ class ReplayChart:
 
     @staticmethod
     def _set_trace(trace, current, minutes, values, log_y):
+        if len(minutes) == 0:
+            trace.update(x=[], y=[], customdata=[])
+            return
         offsets = np.rint(minutes * 60).astype('timedelta64[s]')
         times = np.datetime_as_string(np.datetime64(current, 's') + offsets, unit='s')
         raw_values = [float(value) if np.isfinite(value) else None for value in values]
