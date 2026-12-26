@@ -15,15 +15,13 @@ from .retweet_evaluation import (
     MAX_LEAD, MERGE_MINUTES, MIN_LEAD, PERSISTENCE_WINDOW, calibration_cutoffs, label_series, read_scores,
 )
 from .warning_signals import (
-    CONFIDENCE_CUTOFF, GAP_BINS, METRICS, WINDOW_BINS, bootstrap_draws, compare_windows,
+    CONFIDENCE_CUTOFF, STRICT_CUTOFF, STRICT_INDICATORS, GAP_BINS, METRICS, WINDOW_BINS, bootstrap_draws, compare_windows,
     comparison_windows, indicators, observation_grid,
 )
 
 
 WARMUP_STEPS = 2 * WINDOW_BINS + GAP_BINS
 TIMESTAMP_FORMAT = '%Y-%m-%d %H:%M:%S'
-STRICT_CUTOFF = 0.90
-STRICT_INDICATORS = 2
 CONFIRMATION_MINUTES = {
     AVALANCHE: PERSISTENCE_WINDOW,
     # Check the peak's full window and any later candidate that can merge across it.
@@ -36,7 +34,7 @@ def score_triggers(score, cutoff):
 
 
 class ReplaySeries:
-    def __init__(self, observations):
+    def __init__(self, observations, detector='adaptive'):
         self.first, self.values = observation_grid(observations)
         self.last_index = len(self.values) - 1
         self.observed_indices = np.flatnonzero(np.isfinite(self.values))
@@ -49,7 +47,7 @@ class ReplaySeries:
         self._forecasts = {}
         self._background_levels = {}
         try:
-            self.labelled = label_series(observations)
+            self.labelled = label_series(observations, detector)
         except ValueError:
             self.labelled = None
         self.event_starts = {} if self.labelled is None else {
@@ -93,7 +91,12 @@ class ReplaySeries:
         return self._background_levels[minute_index]
 
     def activity_threshold(self, current):
-        if self.labelled is None or current < self.labelled.reference_end:
+        if self.labelled is None:
+            return None
+        if self.labelled.thresholds is not None:
+            value = self.labelled.thresholds.get(current, np.nan)
+            return value if np.isfinite(value) else None
+        if current < self.labelled.reference_end:
             return None
         return float(self.labelled.threshold)
 
@@ -112,6 +115,10 @@ class ReplaySeries:
 
     def activity_history(self, index, window):
         current = self.time_at(index)
+        if self.labelled is not None and self.labelled.thresholds is not None:
+            indices = np.arange(max(0, index - int(window * BINS_PER_MINUTE)), index + 1)
+            levels = np.array([self.labelled.thresholds[self.time_at(int(i))] for i in indices])
+            return (indices - index) / BINS_PER_MINUTE, levels
         threshold = self.activity_threshold(current)
         if threshold is None:
             return np.empty(0), np.empty(0)
@@ -188,7 +195,9 @@ class ReplaySeries:
         return minutes, self.values[index : last + 1]
 
     def confirmed_events(self, start, current):
-        if self.activity_threshold(current) is None:
+        if self.labelled is None or (
+            self.labelled.thresholds is None and current < self.labelled.reference_end
+        ):
             return {}
         events = {}
         for kind, times in self.event_starts.items():
@@ -255,6 +264,9 @@ class StreamReplay:
         default = '2016_Rtw2' if '2016_Rtw2' in self.sources else next(iter(self.sources))
         self.dataset = widgets.Dropdown(
             options=list(self.sources), value=default, description='Ряд',
+        )
+        self.detector = widgets.Dropdown(
+            options=[('Адаптивный', 'adaptive'), ('Исходный P99', 'legacy')], description='Детектор',
         )
         self.speed = widgets.IntSlider(value=1, min=1, max=200, description='Скорость ×')
         self.rule = widgets.ToggleButtons(
@@ -325,7 +337,7 @@ class StreamReplay:
         self.metrics = widgets.HTML(layout=widgets.Layout(overflow='auto'))
         self.chart = ReplayChart(self._apply_chart_zoom)
         self.view = widgets.VBox([
-            widgets.HBox([self.dataset, self.speed], layout=widgets.Layout(flex_flow='row wrap')),
+            widgets.HBox([self.dataset, self.detector, self.speed], layout=widgets.Layout(flex_flow='row wrap')),
             widgets.HBox(
                 [self.play, self.pause, self.step], layout=widgets.Layout(flex_flow='row wrap'),
             ),
@@ -350,6 +362,7 @@ class StreamReplay:
         self._updating_position = False
         self._roc_cutoffs = None
         self.dataset.observe(self._select_dataset, names='value')
+        self.detector.observe(self._change_detector, names='value')
         self.position.observe(self._seek, names='value')
         self.history_window.observe(self._render_status, names='value')
         self.history_window.observe(self._render_chart, names='value')
@@ -368,12 +381,19 @@ class StreamReplay:
         self.step.on_click(self._step_once)
         self._select_dataset()
 
-    def _select_dataset(self, _=None):
+    def _change_detector(self, _):
+        self._roc_cutoffs = None
+        self._select_dataset(keep_position=True)
+
+    def _select_dataset(self, _=None, keep_position=False):
         self._pause()
-        self.bookmark = None
+        if not keep_position:
+            self.bookmark = None
         self.chart.reset_vertical_zoom()
         try:
-            self.series = ReplaySeries(read_observations(self.sources[self.dataset.value]))
+            self.series = ReplaySeries(
+                read_observations(self.sources[self.dataset.value]), self.detector.value,
+            )
         except (OSError, ValueError, KeyError) as error:
             self.series = None
             self.chart.clear()
@@ -386,7 +406,8 @@ class StreamReplay:
         self._updating_position = True
         try:
             self.position.max = self.series.last_index
-            self.position.value = self.series.initial_index
+            if not keep_position:
+                self.position.value = self.series.initial_index
         finally:
             self._updating_position = False
         self._set_timestamp_input()
@@ -464,7 +485,8 @@ class StreamReplay:
             return
         try:
             series = {
-                name: label_series(read_observations(path)) for name, path in self.sources.items()
+                name: label_series(read_observations(path), self.detector.value)
+                for name, path in self.sources.items()
             }
             scores = {name: read_scores(path) for name, path in score_paths.items()}
             self._roc_cutoffs = calibration_cutoffs(series, scores)
@@ -504,12 +526,12 @@ class StreamReplay:
             marker = f' · Метка {self.series.time_at(self.bookmark):{TIMESTAMP_FORMAT}}'
         ended = ' · Конец ряда' if index == self.series.last_index else ''
         avalanche = self.series.last_confirmed_avalanche(moment)
-        if self.series.activity_threshold(moment) is None:
-            event_status = 'Разметка лавин пока недоступна: порог активности ещё не определён.'
+        if avalanche is None and self.series.activity_threshold(moment) is None:
+            event_status = 'Разметка лавин пока недоступна: недостаточно данных для порога.'
         elif avalanche is None:
             event_status = 'К текущему моменту лавины не подтверждены.'
         else:
-            event_status = f'Начало последней подтверждённой лавины: {avalanche:%d.%m.%Y %H:%M}.'
+            event_status = f'Начало последней подтверждённой лавины: {avalanche:%d.%m.%Y %H:%M:%S}.'
             if moment - avalanche > self.history_window.value * MINUTE:
                 event_status += ' Начало за пределами окна графика.'
         self.summary.value = (
@@ -545,7 +567,9 @@ class StreamReplay:
             layers = {name for name, checkbox in self.layers.items() if checkbox.value}
             labelled = self.series.labelled
             notice = ''
-            if 'activity' in layers and labelled is not None and current < labelled.reference_end:
+            if 'activity' in layers and labelled is not None and labelled.thresholds is not None:
+                notice = 'Порог старта по предыдущим 60 минутам. Пробелы означают нехватку данных.'
+            elif 'activity' in layers and labelled is not None and current < labelled.reference_end:
                 notice = f'Порог активности появится после {labelled.reference_end:%d.%m.%Y %H:%M}.'
             self.layer_notice.value = notice
             metric = self.score_metric.value

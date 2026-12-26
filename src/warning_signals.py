@@ -5,6 +5,8 @@ from .retweet_data import BINS_PER_MINUTE, STEP, write_csv
 
 METRICS = {'ac1': 'AC(1)', 'variance': 'Дисперсия', 'skewness': 'Асимметрия'}
 CONFIDENCE_CUTOFF = 0.95
+STRICT_CUTOFF = 0.90
+STRICT_INDICATORS = 2
 WINDOW_BINS = 30 * BINS_PER_MINUTE
 GAP_BINS = 5 * BINS_PER_MINUTE
 MIN_COVERAGE = 0.90

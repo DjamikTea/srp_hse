@@ -1,0 +1,11 @@
+dataset,detector,total,reference,calibration,test,short_peaks
+2016_Rtw1,legacy,0,0,0,0,22
+2016_Rtw1,adaptive,6,0,2,4,29
+2016_Rtw2,legacy,5,0,1,4,120
+2016_Rtw2,adaptive,38,12,19,7,89
+2016_Rtw3,legacy,0,0,0,0,29
+2016_Rtw3,adaptive,11,2,5,4,32
+2020_Rtw1,legacy,0,0,0,0,13
+2020_Rtw1,adaptive,5,0,5,0,29
+2020_Rtw2,legacy,0,0,0,0,9
+2020_Rtw2,adaptive,6,2,3,1,28

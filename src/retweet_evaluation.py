@@ -1,17 +1,19 @@
 import csv
+from bisect import bisect_left
 from collections import defaultdict
 from dataclasses import dataclass
 from datetime import datetime
 
 import numpy as np
 
+from .adaptive_detector import DEFAULT, CONFIRM_MINUTES, adaptive_events
 from .retweet_data import BINS_PER_MINUTE, MINUTE, write_csv
 from .warning_signals import METRICS
 
 
 MIN_LEAD = 5
 MAX_LEAD = 30
-PERSISTENCE_WINDOW = 5
+PERSISTENCE_WINDOW = CONFIRM_MINUTES
 MIN_EXCEEDANCES = 4
 MERGE_MINUTES = 10
 LOOKAHEAD = MAX_LEAD + PERSISTENCE_WINDOW - 1
@@ -28,7 +30,9 @@ class Label:
 class LabelledSeries:
     minutes: list[datetime]
     totals: dict[datetime, int]
-    threshold: float
+    threshold: float | None
+    thresholds: dict[datetime, float] | None
+    background: dict[datetime, float] | None
     reference_end: datetime
     test_start: datetime
     events: list[tuple[datetime, datetime]]
@@ -80,22 +84,23 @@ def detect_events(minutes, totals, threshold):
 
 def forecast_labels(minutes, events, uncertain_starts, reference_end, test_start):
     labels = {}
+    uncertain = sorted(uncertain_starts)
     for timestamp in minutes:
         horizon_end = timestamp + LOOKAHEAD * MINUTE
         if timestamp < reference_end or timestamp < test_start <= horizon_end:
             continue
         if horizon_end > minutes[-1]:
             continue
-        if any(start - (MIN_LEAD - 1) * MINUTE <= timestamp <= end for start, end in events):
+        if any(start - MIN_LEAD * MINUTE < timestamp <= end for start, end in events):
             continue
         event = next(
             (start for start, _ in events
              if MIN_LEAD * MINUTE <= start - timestamp <= MAX_LEAD * MINUTE),
             None,
         )
-        if event is None and any(
-            timestamp + i * MINUTE in uncertain_starts for i in range(MAX_LEAD + 1)
-        ):
+        index = bisect_left(uncertain, timestamp)
+        if (event is None and index < len(uncertain)
+                and uncertain[index] <= timestamp + MAX_LEAD * MINUTE):
             continue
         split = 'test' if timestamp >= test_start else 'calibration'
         labels[timestamp] = Label(int(event is not None), split, event)
@@ -120,13 +125,15 @@ def short_control_minutes(peaks, labels):
     controls = set()
     for peak in peaks:
         for lead in range(MIN_LEAD, MAX_LEAD + 1):
-            timestamp = peak - lead * MINUTE
+            timestamp = peak.replace(second=0) - lead * MINUTE
+            if peak - timestamp > MAX_LEAD * MINUTE:
+                continue
             if timestamp in labels and labels[timestamp].target == 0:
                 controls.add(timestamp)
     return controls
 
 
-def label_series(observations):
+def label_series(observations, detector='legacy', config=DEFAULT):
     totals = minute_totals(observations)
     if len(totals) < 4:
         raise ValueError(
@@ -136,14 +143,21 @@ def label_series(observations):
     minutes = [first + i * MINUTE for i in range((last - first) // MINUTE + 1)]
     reference_end = minutes[len(minutes) // 4]
     test_start = minutes[3 * len(minutes) // 4]
-    reference = [total for timestamp, total in totals.items() if timestamp < reference_end]
-    threshold = np.quantile(reference, 0.99, method='inverted_cdf')
-    events, uncertain_starts = detect_events(minutes, totals, threshold)
+    threshold = thresholds = background = None
+    if detector == 'legacy':
+        reference = [total for timestamp, total in totals.items() if timestamp < reference_end]
+        threshold = np.quantile(reference, 0.99, method='inverted_cdf')
+        events, uncertain_starts = detect_events(minutes, totals, threshold)
+        short_peaks = list(detect_short_peaks(minutes, totals, threshold, events))
+    elif detector == 'adaptive':
+        events, uncertain_starts, short_peaks, thresholds, background = adaptive_events(observations, config)
+    else:
+        raise ValueError(f'Неизвестный детектор: {detector}')
     labels = forecast_labels(minutes, events, uncertain_starts, reference_end, test_start)
-    short_peaks = list(detect_short_peaks(minutes, totals, threshold, events))
     short_controls = short_control_minutes(short_peaks, labels)
     return LabelledSeries(
-        minutes, totals, threshold, reference_end, test_start, events, short_peaks, labels,
+        minutes, totals, threshold, thresholds, background, reference_end, test_start,
+        events, short_peaks, labels,
         short_controls,
     )
 
