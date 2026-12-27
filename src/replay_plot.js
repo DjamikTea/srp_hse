@@ -5,15 +5,24 @@ const config = {
     scrollZoom: true,
     doubleClick: 'autosize',
     displaylogo: false,
-    modeBarButtonsToRemove: ['pan2d', 'select2d', 'lasso2d'],
+    modeBarButtonsToRemove: ['select2d', 'lasso2d'],
 };
 
 let receivedFrame;
 let drawing = false;
 let zoomRevision = 0;
+let paused = false;
+let pausedDragMode = 'pan';
 
 function sendZoom(change) {
+    if (change.dragmode && paused) {
+        pausedDragMode = change.dragmode;
+        Plotly.relayout(chart, { 'yaxis.fixedrange': pausedDragMode === 'pan' });
+    }
     const message = {};
+    if (paused && pausedDragMode === 'pan' && change['xaxis.autorange'] === true) {
+        message.resetY = true;
+    }
     for (const [name, axis] of [['X', 'xaxis'], ['Y', 'yaxis']]) {
         if (change[`${axis}.autorange`] === true) {
             message[`reset${name}`] = true;
@@ -46,6 +55,13 @@ async function draw() {
     drawing = true;
     try {
         const { data, layout } = JSON.parse(frame.dataset.figure);
+        paused = layout.dragmode === 'pan';
+        if (paused) {
+            layout.dragmode = pausedDragMode;
+            layout.yaxis.fixedrange = pausedDragMode === 'pan';
+        } else {
+            pausedDragMode = 'pan';
+        }
         await Plotly.react(chart, data, layout, config);
         if (firstRender) chart.on('plotly_relayout', sendZoom);
     } finally {

@@ -1,6 +1,7 @@
 from datetime import timedelta
 from html import escape
 from json import loads
+from math import ceil, floor
 from pathlib import Path
 
 import ipywidgets as widgets
@@ -56,6 +57,8 @@ class ReplayChart:
     def __init__(self, zoom_changed):
         self._zoom_changed = zoom_changed
         self._window = DEFAULT_WINDOW
+        self._x_center = 0
+        self._playing = False
         self._y_zoom = None
         self._revision = 0
         traces = [
@@ -168,15 +171,21 @@ class ReplayChart:
 
         window = self._window
         if layout.get('resetX'):
+            self.reset_horizontal_pan()
             window = DEFAULT_WINDOW
         elif 'xRange' in layout:
             lower, upper = layout['xRange']
+            if not self._playing:
+                self._x_center = (lower + upper) / 2
             span = (upper - lower) / 2
             window = round(float(np.clip(span, MIN_WINDOW, MAX_WINDOW)), 2)
         self._zoom_changed(window)
 
     def reset_vertical_zoom(self):
         self._y_zoom = None
+
+    def reset_horizontal_pan(self):
+        self._x_center = 0
 
     def clear(self):
         for trace in self.figure.data[:2]:
@@ -190,7 +199,7 @@ class ReplayChart:
         self._publish()
 
     @staticmethod
-    def _set_trace(trace, current, minutes, values, log_y):
+    def _set_trace(trace, current, minutes, values, log_y, shift):
         if len(minutes) == 0:
             trace.update(x=[], y=[], customdata=[])
             return
@@ -198,12 +207,12 @@ class ReplayChart:
         times = np.datetime_as_string(np.datetime64(current, 's') + offsets, unit='s')
         raw_values = [float(value) if np.isfinite(value) else None for value in values]
         trace.update(
-            x=minutes, y=log_scale(values) if log_y else values,
+            x=minutes + shift, y=log_scale(values) if log_y else values,
             customdata=list(zip(np.char.replace(times, 'T', ' '), raw_values)),
         )
 
     @staticmethod
-    def _set_candles(trace, current, minutes, values, log_y, interval):
+    def _set_candles(trace, current, minutes, values, log_y, interval, shift):
         midnight = current.replace(hour=0, minute=0, second=0, microsecond=0)
         seconds = np.rint(minutes * 60).astype(int)
         buckets = ((current - midnight).seconds + seconds) // interval
@@ -218,7 +227,7 @@ class ReplayChart:
             opening, high, low, closing = samples[0], samples.max(), samples.min(), samples[-1]
             start = current + timedelta(seconds=int(offsets[present][0]))
             end = current + timedelta(seconds=int(offsets[present][-1]))
-            points.append((offsets[0] + offsets[-1]) / 120)
+            points.append((offsets[0] + offsets[-1]) / 120 + shift)
             ohlc.append((opening, high, low, closing))
             labels.append(
                 f'{start:%d.%m.%Y %H:%M:%S} – {end:%H:%M:%S}<br>'
@@ -243,48 +252,52 @@ class ReplayChart:
             axis.update(tickmode='array', tickvals=positions, ticktext=labels)
         return axis
 
-    def _shapes(self, series, current, index, bookmark, window, layers, alarm_spans):
+    def _shapes(self, series, current, index, bookmark, left, right, layers, alarm_spans):
         shapes = [dict(
             type='rect', xref='x', yref='paper', x0=start, x1=end, y0=0, y1=1,
             fillcolor='rgba(195, 38, 52, 0.22)', line=dict(width=0), layer='below',
         ) for start, end in alarm_spans]
-        if 'preview' in layers:
+        if 'preview' in layers and right > 0:
             shapes.append(dict(
-                type='rect', xref='paper', yref='paper', x0=0.5, x1=1, y0=0, y1=1,
+                type='rect', xref='x', yref='paper', x0=max(0, left), x1=right, y0=0, y1=1,
                 fillcolor='#f1f5fb', line=dict(width=0), layer='below',
             ))
         if 'events' in layers:
-            events = series.confirmed_events(current - window * MINUTE, current)
+            events = series.confirmed_events(current + left * MINUTE, current)
             for kind, starts in events.items():
                 bottom = 0.79 if kind == SHORT_PEAK else 0
                 for start in starts:
                     offset = (start - current) / MINUTE
-                    shapes.append(vertical_line(offset, EVENT_STYLES[kind], bottom))
-        if bookmark is not None and index - window * BINS_PER_MINUTE <= bookmark < index:
-            shapes.append(vertical_line((bookmark - index) / BINS_PER_MINUTE, BOOKMARK_STYLE))
+                    if offset <= right:
+                        shapes.append(vertical_line(offset, EVENT_STYLES[kind], bottom))
+        if bookmark is not None and bookmark < index:
+            offset = (bookmark - index) / BINS_PER_MINUTE
+            if left <= offset <= right:
+                shapes.append(vertical_line(offset, BOOKMARK_STYLE))
         shapes.append(vertical_line(0, PLAYHEAD_STYLE))
         return shapes
 
-    def _horizontal_level(self, key, start, level, log_y, label):
+    def _horizontal_level(self, key, start, end, level, log_y, label):
         trace = self._overlays[key]
         if level is None:
             trace.update(visible=False, x=[], y=[])
             return
         y = float(log_scale(level)) if log_y else level
         trace.update(
-            visible=True, x=[start, 0], y=[y, y], name=label,
+            visible=True, x=[start, end], y=[y, y], name=label,
             hovertemplate='%{fullData.name}<extra></extra>',
         )
 
     def _update_overlays(
-        self, series, current, index, window, log_y, layers, metric, cutoff, interval, candles,
+        self, series, index, window, shift, log_y, layers, metric, cutoff, interval, candles,
     ):
+        current = series.time_at(index)
         background = self._overlays['background']
         background.visible = 'background' in layers
         background_values = []
         if background.visible:
             minutes, background_values = series.background_history(index, window)
-            self._set_trace(background, current, minutes, background_values, log_y)
+            self._set_trace(background, current, minutes, background_values, log_y, shift)
         else:
             background.update(x=[], y=[], customdata=[])
 
@@ -294,7 +307,7 @@ class ReplayChart:
             minutes, activity_values = series.activity_history(index, window)
         activity.visible = len(activity_values) > 0
         if activity.visible:
-            self._set_trace(activity, current, minutes, activity_values, log_y)
+            self._set_trace(activity, current, minutes, activity_values, log_y, shift)
         else:
             activity.update(x=[], y=[], customdata=[])
         start = max(-window, (series.first - current) / MINUTE)
@@ -309,10 +322,10 @@ class ReplayChart:
             unit = f'{interval} с' if interval < 60 else f'{interval // 60} мин'
             if candles:
                 average_candle.name = f'Свечи среднего за {unit}'
-                self._set_candles(average_candle, current, minutes, average_values, log_y, interval)
+                self._set_candles(average_candle, current, minutes, average_values, log_y, interval, shift)
             else:
                 average.name = f'Среднее за {unit}'
-                self._set_trace(average, current, minutes, average_values, log_y)
+                self._set_trace(average, current, minutes, average_values, log_y, shift)
         if not average.visible:
             average.update(x=[], y=[], customdata=[])
         if not average_candle.visible:
@@ -323,59 +336,89 @@ class ReplayChart:
         self.figure.layout.yaxis2.visible = score.visible
         if score.visible:
             minutes, scores = series.score_history(index, window, metric)
-            score.name = f'Балл · {METRICS[metric]}'
-            self._set_trace(score, current, minutes, scores, log_y=False)
+            score.name = 'Комплексный балл' if metric == 'complex' else f'Балл · {METRICS[metric]}'
+            self._set_trace(score, current, minutes, scores, False, shift)
         else:
             score.update(x=[], y=[], customdata=[])
         alert = cutoff if score.visible and cutoff is not None and np.isfinite(cutoff) else None
-        self._horizontal_level('alert', start, alert, False, (
+        self._horizontal_level('alert', start + shift, shift, alert, False, (
             f'Порог тревоги = {alert:.3f}' if alert is not None else ''
         ))
         return np.r_[background_values, average_values, activity_values]
 
     def update(
         self, series, index, bookmark, window, y_scale, y_max, layers, score_metric, score_cutoff,
-        candle_interval=None, average_interval=60, alarm_spans=(),
+        candle_interval=None, average_interval=60, alarm_cutoffs=None, required_indicators=1,
+        playing=False,
     ):
         self._window = window
+        self._playing = playing
+        if playing:
+            self.reset_horizontal_pan()
+        self._x_center = float(np.clip(
+            self._x_center, -index / BINS_PER_MINUTE, (series.last_index - index) / BINS_PER_MINUTE,
+        ))
+        left, right = self._x_center - window, self._x_center + window
         current = series.time_at(index)
         log_y = y_scale == 'symlog'
-        ticks = np.linspace(-window, window, num=5)
+        ticks = np.linspace(left, right, num=5)
+
+        # Keep all x coordinates relative to the playhead, even when it is offscreen.
+        # Fetch only the displayed slice and pad it to include complete edge buckets.
+        padding = max(candle_interval or 0, average_interval if 'minute_average' in layers else 0)
+        padding /= 60
+        past_index = max(0, min(index, index + ceil(min(0, right + padding) * BINS_PER_MINUTE)))
+        future_index = min(series.last_index, index + floor(max(0, left - padding) * BINS_PER_MINUTE))
+        past_shift = (past_index - index) / BINS_PER_MINUTE
+        future_shift = (future_index - index) / BINS_PER_MINUTE
+        past_window = max(0, past_shift - min(0, left - padding))
+        future_window = max(0, right + padding - future_shift)
+        if left > 0:
+            layers = layers - {'observations', 'background', 'activity', 'minute_average', 'score', 'alarms'}
+
         visible_values = []
-        sources = [('observations', series.history), ('preview', series.preview)]
-        for i, (layer, source) in enumerate(sources):
-            visible = layer in layers
+        sources = [
+            ('observations', series.history, past_index, past_window, past_shift),
+            ('preview', series.preview, future_index, future_window, future_shift),
+        ]
+        for i, (layer, source, anchor, span, shift) in enumerate(sources):
+            visible = layer in layers and (layer != 'preview' or right >= 0)
             line, candle = self.figure.data[i], self.figure.data[i + 2]
             line.visible = visible and candle_interval is None
             candle.visible = visible and candle_interval is not None
             if visible:
-                minutes, values = source(index, window)
-                if layer == 'preview' and candle.visible:
+                minutes, values = source(anchor, span)
+                if layer == 'preview' and candle.visible and anchor == index:
                     minutes, values = minutes[1:], values[1:]
                 visible_values.extend(values)
                 if candle.visible:
-                    self._set_candles(candle, current, minutes, values, log_y, candle_interval)
+                    self._set_candles(candle, series.time_at(anchor), minutes, values, log_y, candle_interval, shift)
                 else:
-                    self._set_trace(line, current, minutes, values, log_y)
+                    self._set_trace(line, series.time_at(anchor), minutes, values, log_y, shift)
             if not line.visible:
                 line.update(x=[], y=[], customdata=[])
             if not candle.visible:
                 candle.update(x=[], open=[], high=[], low=[], close=[], text=[])
-        self.figure.layout.annotations[0].visible = 'preview' in layers
+        self.figure.layout.annotations[0].visible = 'preview' in layers and right > 0
         for trace in self.figure.data[5:-len(self._overlays)]:
             if trace.name in EVENT_STYLES:
                 trace.visible = 'events' in layers
         levels = self._update_overlays(
-            series, current, index, window, log_y, layers, score_metric, score_cutoff, average_interval,
+            series, past_index, past_window, past_shift, log_y, layers, score_metric, score_cutoff, average_interval,
             candles=candle_interval is not None,
         )
         axis_y = self._vertical_axis(np.r_[visible_values, levels], log_y, y_max)
         self.figure.layout.xaxis.update(
-            range=[-window, window], autorange=False, tickmode='array', tickvals=ticks,
+            range=[left, right], autorange=False, tickmode='array', tickvals=ticks,
             ticktext=[(current + timedelta(minutes=t)).strftime('%H:%M:%S') for t in ticks],
         )
         self.figure.layout.yaxis.update(axis_y)
+        self.figure.layout.dragmode = 'zoom' if playing else 'pan'
+        alarm_spans = [
+            (start + past_shift, end + past_shift)
+            for start, end in series.alarm_spans(past_index, past_window, alarm_cutoffs, required_indicators)
+        ] if 'alarms' in layers and alarm_cutoffs is not None else ()
         self.figure.layout.shapes = self._shapes(
-            series, current, index, bookmark, window, layers, alarm_spans,
+            series, current, index, bookmark, left, right, layers, alarm_spans,
         )
         self._publish()

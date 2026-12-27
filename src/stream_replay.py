@@ -7,12 +7,14 @@ from time import monotonic
 import ipywidgets as widgets
 import numpy as np
 
+from . import complex_alarm
 from .replay_plot import AVALANCHE, DEFAULT_WINDOW, MAX_WINDOW, MIN_WINDOW, SHORT_PEAK, ReplayChart
 from .retweet_data import (
     BINS_PER_MINUTE, MINUTE, STEP, dataset_name, output_path, read_observations, retweet_sources,
 )
 from .retweet_evaluation import (
     MAX_LEAD, MERGE_MINUTES, MIN_LEAD, PERSISTENCE_WINDOW, calibration_cutoffs, label_series, read_scores,
+    roc_curve, ScoredMinute,
 )
 from .warning_signals import (
     CONFIDENCE_CUTOFF, STRICT_CUTOFF, STRICT_INDICATORS, GAP_BINS, METRICS, WINDOW_BINS, bootstrap_draws, compare_windows,
@@ -20,6 +22,7 @@ from .warning_signals import (
 )
 
 
+ROC_MAX_FPR = 0.05
 WARMUP_STEPS = 2 * WINDOW_BINS + GAP_BINS
 TIMESTAMP_FORMAT = '%Y-%m-%d %H:%M:%S'
 CONFIRMATION_MINUTES = {
@@ -31,6 +34,26 @@ CONFIRMATION_MINUTES = {
 
 def score_triggers(score, cutoff):
     return cutoff is not None and np.isfinite(score) and score >= cutoff
+
+
+def confirmed_roc_cutoff(series, scores):
+    # Two votes at a common threshold are equivalent to thresholding the second score.
+    rows = []
+    for name, record in series.items():
+        for timestamp, label in record.labels.items():
+            if label.split != 'calibration':
+                continue
+            values = scores[name].get(timestamp, {})
+            valid = sorted(values[m] for m in METRICS if m in values and np.isfinite(values[m]))
+            if len(valid) >= STRICT_INDICATORS:
+                rows.append(ScoredMinute(name, timestamp, label.target, label.event, valid[-STRICT_INDICATORS]))
+    curve = roc_curve(rows)
+    if curve is None:
+        return None
+    allowed = curve.fpr <= ROC_MAX_FPR
+    # Thresholds descend from infinity, so a tie favours fewer alarms.
+    quality = np.where(allowed, curve.tpr - curve.fpr, -np.inf)
+    return curve.thresholds[np.argmax(quality)]
 
 
 class ReplaySeries:
@@ -45,6 +68,7 @@ class ReplaySeries:
         if self.initial_index > self.last_index:
             self.initial_index = 0
         self._forecasts = {}
+        self._complex_parts = {}
         self._background_levels = {}
         try:
             self.labelled = label_series(observations, detector)
@@ -152,8 +176,26 @@ class ReplaySeries:
         indices = np.arange(origin, index + 1) if running else np.asarray(ends) - 1
         return (indices - index) / BINS_PER_MINUTE, np.asarray(averages)
 
+    def complex_parts(self, index):
+        minute = self._minute_index(index)
+        if minute not in self._complex_parts:
+            history = []
+            for age in range(complex_alarm.HISTORY):
+                previous = minute - age * BINS_PER_MINUTE
+                if previous < 0:
+                    break
+                _, forecast = self.forecast(previous)
+                if forecast is None or not np.isfinite(forecast[1][:, 3]).all():
+                    break
+                history.append(forecast[1][:, 3])
+            self._complex_parts[minute] = complex_alarm.components(self.values, minute, history)
+        return self._complex_parts[minute]
+
     def score_history(self, index, window, metric):
         indices = self._minute_indices(index, window)
+        if metric == 'complex':
+            scores = [complex_alarm.weighted_score(self.complex_parts(int(i))) for i in indices]
+            return (indices - index) / BINS_PER_MINUTE, np.asarray(scores)
         metric_index = tuple(METRICS).index(metric)
         scores = []
         for i in indices:
@@ -162,19 +204,21 @@ class ReplaySeries:
         return (indices - index) / BINS_PER_MINUTE, np.asarray(scores)
 
     def alarm_spans(self, index, window, cutoffs, required):
-        thresholds = [cutoffs.get(metric) for metric in METRICS]
+        metrics = ('complex',) if 'complex' in cutoffs else METRICS
+        thresholds = [cutoffs.get(metric) for metric in metrics]
         if sum(cutoff is not None and np.isfinite(cutoff) for cutoff in thresholds) < required:
             return []
         first = max(0, index - int(window * BINS_PER_MINUTE))
         spans = []
         for minute in range(self._minute_index(first), index, BINS_PER_MINUTE):
-            _, forecast = self.forecast(minute)
-            if forecast is None:
-                continue
-            votes = sum(
-                score_triggers(score, cutoff)
-                for score, cutoff in zip(forecast[1][:, 3], thresholds)
-            )
+            if 'complex' in cutoffs:
+                scores = [complex_alarm.weighted_score(self.complex_parts(minute))]
+            else:
+                _, forecast = self.forecast(minute)
+                if forecast is None:
+                    continue
+                scores = forecast[1][:, 3]
+            votes = sum(score_triggers(score, cutoff) for score, cutoff in zip(scores, thresholds))
             if votes < required:
                 continue
             left = (max(first, minute) - index) / BINS_PER_MINUTE
@@ -214,7 +258,7 @@ def forecast_table(forecast, cutoffs, required_indicators=1):
     cells = ('Индикатор', 'Значение', 'Δ к фону', '95%-й ДИ для Δ', 'Балл', 'Порог', 'Состояние')
     rows = ['<tr>' + ''.join(f'<th scope="col">{cell}</th>' for cell in cells) + '</tr>']
     triggered = []
-    available = False
+    available = 0
     for index, (metric, title) in enumerate(METRICS.items()):
         cutoff = cutoffs.get(metric)
         current, delta, low, high, score = (np.nan,) * 5
@@ -230,7 +274,7 @@ def forecast_table(forecast, cutoffs, required_indicators=1):
             cutoff_text, state = 'выкл.', 'Тревога отключена'
         else:
             cutoff_text = f'{cutoff:.3f}'
-            available = True
+            available += 1
             state = 'Тревоги нет'
             if score_triggers(score, cutoff):
                 triggered.append(title)
@@ -251,9 +295,24 @@ def forecast_table(forecast, cutoffs, required_indicators=1):
             + ', '.join(triggered) + '</strong>'
         )
     else:
-        status = 'Тревоги нет' if available else 'Нет оценки тревоги'
+        status = 'Тревоги нет' if available >= required_indicators else 'Нет оценки тревоги'
     table = '<table style="font:13px system-ui,sans-serif">' + ''.join(rows) + '</table>'
     return status, table
+
+
+def complex_table(parts, cutoff):
+    if parts is None or cutoff is None:
+        return 'Нет оценки комплексной тревоги', ''
+    score = complex_alarm.weighted_score(parts)
+    state = (f'<strong style="color:#a52028">Тревога на горизонте {MIN_LEAD}–{MAX_LEAD} мин</strong>'
+             if score_triggers(score, cutoff) else 'Тревоги нет')
+    status = f'{state} · балл {score:.5f} · порог {cutoff:.5f}'
+    rows = ['<tr><th>Признак</th><th>Балл</th><th>Вес</th><th>Вклад</th></tr>']
+    for name, weight in complex_alarm.WEIGHTS.items():
+        value = parts[name]
+        rows.append(f'<tr><td>{name}</td><td>{value:.3f}</td><td>{weight:.0%}</td>'
+                    f'<td>{weight * value:.3f}</td></tr>')
+    return status, '<table>' + ''.join(rows) + '</table>'
 
 
 class StreamReplay:
@@ -270,8 +329,13 @@ class StreamReplay:
         )
         self.speed = widgets.IntSlider(value=1, min=1, max=200, description='Скорость ×')
         self.rule = widgets.ToggleButtons(
-            options=[('Строгий', 'strict'), ('95%-й ДИ', 'confidence'), ('Пороги ROC', 'roc')],
+            options=[('Строгий', 'strict'), ('95%-й ДИ', 'confidence'), ('Пороги ROC', 'roc'),
+                     ('Комплексный', 'complex')],
             description='Тревога',
+        )
+        self.confirm = widgets.Checkbox(
+            value=True, description='Подтверждение вторым индикатором', indent=False,
+            layout=widgets.Layout(width='330px'),
         )
         self.position = widgets.IntSlider(
             description='Время', readout=False, continuous_update=False,
@@ -343,7 +407,7 @@ class StreamReplay:
             ),
             self.position,
             widgets.HBox([self.timestamp, self.mark], layout=widgets.Layout(flex_flow='row wrap')),
-            self.summary, self.rule, self.notice,
+            self.summary, self.rule, self.confirm, self.notice,
             widgets.HBox(
                 [self.history_window, self.y_scale, self.y_auto, self.y_max,
                  self.chart_type, self.candle_interval],
@@ -361,6 +425,8 @@ class StreamReplay:
         self._task = None
         self._updating_position = False
         self._roc_cutoffs = None
+        self._confirmed_cutoff = None
+        self._complex_cutoff = None
         self.dataset.observe(self._select_dataset, names='value')
         self.detector.observe(self._change_detector, names='value')
         self.position.observe(self._seek, names='value')
@@ -374,6 +440,7 @@ class StreamReplay:
         for checkbox in self.layers.values():
             checkbox.observe(self._change_layers, names='value')
         self.score_metric.observe(self._render_chart, names='value')
+        self.confirm.observe(self._change_rule, names='value')
         self.rule.observe(self._change_rule, names='value')
         self.mark.on_click(self._mark_time)
         self.play.on_click(self._start)
@@ -383,12 +450,15 @@ class StreamReplay:
 
     def _change_detector(self, _):
         self._roc_cutoffs = None
+        self._confirmed_cutoff = None
+        self._complex_cutoff = None
         self._select_dataset(keep_position=True)
 
     def _select_dataset(self, _=None, keep_position=False):
         self._pause()
         if not keep_position:
             self.bookmark = None
+        self.chart.reset_horizontal_pan()
         self.chart.reset_vertical_zoom()
         try:
             self.series = ReplaySeries(
@@ -439,11 +509,13 @@ class StreamReplay:
     def _seek(self, _):
         if not self._updating_position and self.series is not None:
             self._pause()
+            self.chart.reset_horizontal_pan()
             self._set_timestamp_input()
             self._show_rule_notice()
             self._render()
 
     def _go_to(self, index):
+        self.chart.reset_horizontal_pan()
         self._updating_position = True
         try:
             self.position.value = index
@@ -470,12 +542,57 @@ class StreamReplay:
         self._render_chart()
 
     def _show_rule_notice(self):
+        self.confirm.disabled = self.rule.value in ('strict', 'complex')
+        self.confirm.layout.display = 'none' if self.rule.value == 'complex' else ''
+        self.score_metric.layout.display = 'none' if self.rule.value == 'complex' else ''
         self.notice.value = ''
         if self.rule.value == 'strict':
             self.notice.value = 'Тревога, если хотя бы два индикатора набрали 0,90 за одну минуту.'
             return
-        if self.rule.value != 'roc' or self._roc_cutoffs is not None:
+        if self.rule.value == 'confidence':
+            self.notice.value = (
+                'Два балла от 0,95 в одну минуту.' if self.confirm.value
+                else 'Достаточно одного балла от 0,95.'
+            )
             return
+        if self.rule.value == 'complex':
+            if self._complex_cutoff is None:
+                self._load_complex()
+            if self._complex_cutoff is not None:
+                self.notice.value = (
+                    'Максимумы трёх баллов за 5 минут, рост за 5, 10 и 15 минут и ускорение. '
+                    'Порог выбран по охвату лавин при ограничении 5% ложных минут на калибровке.'
+                )
+                if self.series and self.series.labelled:
+                    self.notice.value += f' Тест с {self.series.labelled.test_start:%d.%m %H:%M}.'
+            return
+        if self._roc_cutoffs is None:
+            self._load_roc()
+        if self._roc_cutoffs is None:
+            return
+        if not self.confirm.value:
+            self.notice.value = 'Исходные пороги ROC по отдельным индикаторам. Достаточно одного сигнала.'
+        elif self._confirmed_cutoff is None:
+            self.notice.value = 'Для калибровки ROC нужны оба класса.'
+        elif np.isinf(self._confirmed_cutoff):
+            self.notice.value = 'ROC отключён. При лимите 5% ложных минут на калибровке нет порога с положительным индексом Юдена.'
+        else:
+            self.notice.value = (
+                f'Два балла от {self._confirmed_cutoff:.3f} в одну минуту. '
+                'При подборе порога ROC допускается до 5% ложных минут на калибровке.'
+            )
+
+    def _load_complex(self):
+        try:
+            rows = complex_alarm.dataset_rows(self.sources, self.detector.value, ('calibration',))
+        except (OSError, ValueError, KeyError) as error:
+            self.notice.value = f'Проверьте расчёт в 02_warning_signals.ipynb. {escape(str(error))}'
+            return
+        self._complex_cutoff = complex_alarm.calibrate(rows['calibration'])
+        if self._complex_cutoff is None:
+            self.notice.value = 'Для комплексного режима нужны оба класса на калибровке.'
+
+    def _load_roc(self):
         score_paths = {name: output_path(path, 'scores.csv') for name, path in self.sources.items()}
         if any(not path.is_file() for path in score_paths.values()):
             self.notice.value = (
@@ -489,16 +606,26 @@ class StreamReplay:
                 for name, path in self.sources.items()
             }
             scores = {name: read_scores(path) for name, path in score_paths.items()}
+            self._confirmed_cutoff = confirmed_roc_cutoff(series, scores)
             self._roc_cutoffs = calibration_cutoffs(series, scores)
         except (OSError, ValueError, KeyError) as error:
             self.notice.value = f'Не удалось определить пороги ROC. {escape(str(error))}'
 
     def _cutoffs(self):
+        if self.rule.value == 'complex':
+            return {'complex': self._complex_cutoff}
         if self.rule.value == 'strict':
             return dict.fromkeys(METRICS, STRICT_CUTOFF)
         if self.rule.value == 'confidence':
             return dict.fromkeys(METRICS, CONFIDENCE_CUTOFF)
+        if self.confirm.value:
+            return dict.fromkeys(METRICS, self._confirmed_cutoff)
         return self._roc_cutoffs or {}
+
+    def _required_indicators(self):
+        if self.rule.value == 'complex':
+            return 1
+        return STRICT_INDICATORS if self.rule.value == 'strict' or self.confirm.value else 1
 
     def _update_buttons(self):
         ended = self.series is None or self.position.value >= self.series.last_index
@@ -516,8 +643,10 @@ class StreamReplay:
         moment = self.series.time_at(index)
         observed_at, value = self.series.last_observation(index)
         forecast_at, forecast = self.series.forecast(index)
-        required_indicators = STRICT_INDICATORS if self.rule.value == 'strict' else 1
-        status, table = forecast_table(forecast, self._cutoffs(), required_indicators)
+        if self.rule.value == 'complex':
+            status, table = complex_table(self.series.complex_parts(index), self._complex_cutoff)
+        else:
+            status, table = forecast_table(forecast, self._cutoffs(), self._required_indicators())
         observation = f'y = {value:,}' if observed_at == moment else (
             f'Пропуск · последнее y = {value:,} в {observed_at:%H:%M:%S}'
         )
@@ -572,19 +701,17 @@ class StreamReplay:
             elif 'activity' in layers and labelled is not None and current < labelled.reference_end:
                 notice = f'Порог активности появится после {labelled.reference_end:%d.%m.%Y %H:%M}.'
             self.layer_notice.value = notice
-            metric = self.score_metric.value
+            metric = 'complex' if self.rule.value == 'complex' else self.score_metric.value
             cutoffs = self._cutoffs()
-            required = STRICT_INDICATORS if self.rule.value == 'strict' else 1
-            alarm_spans = self.series.alarm_spans(
-                self.position.value, self.history_window.value, cutoffs, required,
-            ) if 'alarms' in layers else ()
+            required = self._required_indicators()
             self.chart.update(
                 self.series, self.position.value, self.bookmark, self.history_window.value,
                 y_scale=self.y_scale.value, y_max=None if self.y_auto.value else self.y_max.value,
                 layers=layers, score_metric=metric, score_cutoff=cutoffs.get(metric),
                 candle_interval=self.candle_interval.value if self.chart_type.value == 'candles' else None,
                 average_interval=self.candle_interval.value,
-                alarm_spans=alarm_spans,
+                alarm_cutoffs=cutoffs, required_indicators=required,
+                playing=self._task is not None,
             )
 
     def _start(self, _):
@@ -592,12 +719,16 @@ class StreamReplay:
             return
         self._task = asyncio.create_task(self._run())
         self._update_buttons()
+        self._render_chart()
 
     def _pause(self, _=None):
+        was_playing = self._task is not None
         if self._task is not None:
             self._task.cancel()
             self._task = None
         self._update_buttons()
+        if was_playing:
+            self._render_chart()
 
     async def _run(self):
         accrued_steps = 0.0
@@ -620,6 +751,7 @@ class StreamReplay:
             if self._task is asyncio.current_task():
                 self._task = None
                 self._update_buttons()
+                self._render_chart()
 
     def close(self):
         self._pause()
